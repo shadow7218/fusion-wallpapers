@@ -41,6 +41,8 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/PasswordInput";
+import PasswordChecklist from "@/components/PasswordChecklist";
+import { checkPassword } from "@/lib/password-rules";
 import {
   Dialog,
   DialogContent,
@@ -72,6 +74,12 @@ const USE_LOGIN_PAGE = false;
 // Screenshot / copy deterrents on the wallpaper preview. A website can never fully
 // block screenshots; this makes casual copying harder and traceable. Set false to turn off.
 const SCREENSHOT_DETERRENTS = true;
+
+// On phones, scroll a field into view after the keyboard opens so it is never hidden behind it
+const scrollToField = (e: React.FocusEvent<HTMLElement>) => {
+  const el = e.currentTarget;
+  setTimeout(() => el.scrollIntoView({ block: "center", behavior: "smooth" }), 280);
+};
 
 interface PendingIntent {
   type: "download" | "save" | "saved_tab" | "profile_tab";
@@ -283,6 +291,9 @@ export default function FusionWallpapersApp() {
   const [authPassword, setAuthPassword] = useState<string>("");
   const [authConfirmPassword, setAuthConfirmPassword] = useState<string>("");
   const [authCode, setAuthCode] = useState<string>("");
+  const [authRemember, setAuthRemember] = useState<boolean>(true); // "Remember me": on = stay signed in
+  const [pwFocus, setPwFocus] = useState<boolean>(false);
+  const verifyingRef = useRef<boolean>(false);
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSuccessMsg, setAuthSuccessMsg] = useState<string | null>(null);
@@ -361,6 +372,16 @@ export default function FusionWallpapersApp() {
   }, [selectedWallpaper]);
 
   const isAdmin = !!user?.isAdmin; // decided by the server (ADMIN_EMAILS)
+
+  // Live form checks: all in the browser, nothing is sent to the server while typing
+  const pwCheck = checkPassword(authPassword);
+  const confirmState: "idle" | "ok" | "bad" =
+    authConfirmPassword.length === 0 ? "idle" : authConfirmPassword === authPassword ? "ok" : "bad";
+  const pwMatch = confirmState === "ok";
+  const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authEmail.trim());
+  const signInReady = emailOk && authPassword.length > 0;
+  const signUpReady = emailOk && pwCheck.ok && pwMatch;
+  const resetReady = authCode.trim().length >= 4 && pwCheck.ok && pwMatch;
 
   // Warm up the Settings page in the background so it opens instantly
   useEffect(() => {
@@ -747,14 +768,12 @@ export default function FusionWallpapersApp() {
     e.preventDefault();
     if (authLoading) return;
     setAuthError(null);
-    setAuthSuccessMsg(null);
     const cleanEmail = authEmail.trim().toLowerCase();
-    if (!isValidEmail(cleanEmail))
-      return setAuthError("Please enter a valid email address.");
-
+    if (!isValidEmail(cleanEmail)) return setAuthError("Enter a valid email address.");
+    if (!authPassword) return setAuthError("Enter your password.");
     setAuthLoading(true);
     try {
-      const signedInUser = await db.signInWithPassword(cleanEmail, authPassword);
+      const signedInUser = await db.signInWithPassword(cleanEmail, authPassword, authRemember);
       setIsAuthModalOpen(false);
       setAuthPassword("");
       if (signedInUser) await executePendingIntentAfterAuth(signedInUser);
@@ -769,15 +788,10 @@ export default function FusionWallpapersApp() {
     e.preventDefault();
     if (authLoading) return;
     setAuthError(null);
-    setAuthSuccessMsg(null);
     const cleanEmail = authEmail.trim().toLowerCase();
-    if (!isValidEmail(cleanEmail))
-      return setAuthError("Please enter a valid email address.");
-    if (authPassword.length < 6)
-      return setAuthError("Password must be at least 6 characters long.");
-    if (authPassword !== authConfirmPassword)
-      return setAuthError("Passwords do not match.");
-
+    if (!isValidEmail(cleanEmail)) return setAuthError("Enter a valid email address.");
+    if (!checkPassword(authPassword).ok) return setAuthError("Please meet all the password requirements.");
+    if (authPassword !== authConfirmPassword) return setAuthError("Passwords do not match.");
     setAuthLoading(true);
     try {
       const { user: newUser, signedIn } = await db.signUpWithPassword(cleanEmail, authPassword);
@@ -834,21 +848,12 @@ export default function FusionWallpapersApp() {
     e.preventDefault();
     if (authLoading) return;
     setAuthError(null);
-    if (authPassword.length < 6)
-      return setAuthError("New password must be at least 6 characters long.");
-    if (authPassword !== authConfirmPassword)
-      return setAuthError("Passwords do not match.");
-
-    if (authCode.trim().length < 4)
-      return setAuthError("Enter the code from your email.");
-
+    if (authCode.trim().length < 4) return setAuthError("Enter the code from your email.");
+    if (!checkPassword(authPassword).ok) return setAuthError("Please meet all the password requirements.");
+    if (authPassword !== authConfirmPassword) return setAuthError("Passwords do not match.");
     setAuthLoading(true);
     try {
-      await db.resetPasswordWithCode(
-        authEmail.trim().toLowerCase(),
-        authCode.trim(),
-        authPassword
-      );
+      await db.resetPasswordWithCode(authEmail.trim().toLowerCase(), authCode.trim(), authPassword);
       setAuthPassword("");
       setAuthConfirmPassword("");
       setAuthCode("");
@@ -861,17 +866,15 @@ export default function FusionWallpapersApp() {
     }
   };
 
-  const handleVerifyEmailSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (authLoading) return;
+  const verifyWithCode = async (code: string) => {
+    if (verifyingRef.current) return;
     setAuthError(null);
     const cleanEmail = authEmail.trim().toLowerCase();
-    if (authCode.trim().length < 4)
-      return setAuthError("Enter the code from your email.");
-
+    if (code.trim().length < 4) return setAuthError("Enter the code from your email.");
+    verifyingRef.current = true;
     setAuthLoading(true);
     try {
-      const verifiedUser = await db.verifyEmailCode(cleanEmail, authCode.trim());
+      const verifiedUser = await db.verifyEmailCode(cleanEmail, code.trim());
       if (verifiedUser) {
         const defaultName = cleanEmail.split("@")[0] || "Shadow";
         await db.saveProfileName(verifiedUser.id, defaultName).catch(() => {});
@@ -888,15 +891,23 @@ export default function FusionWallpapersApp() {
     } catch (err: any) {
       setAuthError(formatAuthError(err));
     } finally {
+      verifyingRef.current = false;
       setAuthLoading(false);
     }
+  };
+
+  const handleVerifyEmailSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    verifyWithCode(authCode);
   };
 
   const handleResendVerification = async () => {
     if (authLoading || resendCooldown > 0) return;
     setAuthError(null);
+    const cleanEmail = authEmail.trim().toLowerCase();
     try {
-      await db.resendVerificationCode(authEmail.trim().toLowerCase());
+      if (authStep === "UPDATE_PASSWORD") await db.sendPasswordResetCode(cleanEmail);
+      else await db.resendVerificationCode(cleanEmail);
       setResendCooldown(60);
       setAuthSuccessMsg("A new code is on its way.");
     } catch (err: any) {
@@ -3178,7 +3189,7 @@ export default function FusionWallpapersApp() {
           style={{
             background: "rgba(10, 10, 14, 0.88)",
           }}
-          className="glass-container glass-container-rounded border-white/20 text-white sm:max-w-md p-5 shadow-[0_25px_70px_rgba(0,0,0,0.95)]"
+          className="glass-container glass-container-rounded border-white/20 text-white sm:max-w-md p-5 shadow-[0_25px_70px_rgba(0,0,0,0.95)] max-h-[90dvh] overflow-y-auto overscroll-contain"
         >
           <DialogHeader>
             <div className="mx-auto h-11 w-11 rounded-2xl overflow-hidden border border-white/20 mb-1">
@@ -3257,33 +3268,34 @@ export default function FusionWallpapersApp() {
           )}
 
           {authStep === "SIGN_IN" && (
-            <form onSubmit={handleSignInSubmit} className="space-y-3 pt-1">
+            <form onSubmit={handleSignInSubmit} className="space-y-3.5 pt-1" noValidate>
               {authSuccessMsg && (
-                <p className="text-[11px] text-emerald-300 bg-emerald-950/60 p-2.5 rounded-xl border border-emerald-400/30 text-center">
-                  {authSuccessMsg}
-                </p>
+                <p className="rounded-xl border border-white/20 bg-black/60 p-2.5 text-center text-[12px] text-white">{authSuccessMsg}</p>
               )}
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  Email Address
-                </label>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">Email address</label>
                 <div className="relative">
-                  <Mail className="h-3.5 w-3.5 text-white/50 absolute left-3.5 top-3.5" />
+                  <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/55" />
                   <Input
                     type="email"
+                    inputMode="email"
+                    autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    enterKeyHint="next"
                     required
                     placeholder="you@example.com"
                     value={authEmail}
                     onChange={(e) => setAuthEmail(e.target.value)}
-                    className="pl-10 bg-black/70 border-white/20 text-white placeholder:text-white/40 rounded-xl h-10 text-xs w-full"
+                    onFocus={scrollToField}
+                    className="h-12 w-full rounded-xl border-white/20 bg-black/70 text-base text-white placeholder:text-white/40 pl-10"
                   />
                 </div>
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-semibold text-white/90">
-                    Password
-                  </label>
+                  <label className="block text-[12px] font-semibold text-white/90">Password</label>
                   <button
                     type="button"
                     onClick={() => {
@@ -3291,140 +3303,164 @@ export default function FusionWallpapersApp() {
                       setAuthError(null);
                       setAuthSuccessMsg(null);
                     }}
-                    className="text-[11px] text-white hover:underline font-medium"
+                    className="text-[12px] font-medium text-white/80 hover:text-white"
                   >
                     Forgot password?
                   </button>
                 </div>
                 <PasswordInput
+                  autoComplete="current-password"
                   required
                   placeholder="••••••••"
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
-                  className="bg-black/70 border-white/20 text-white placeholder:text-white/40 rounded-xl h-10 text-xs w-full"
+                  onFocus={scrollToField}
+                  className="h-12 w-full rounded-xl border-white/20 bg-black/70 text-base text-white placeholder:text-white/40"
                 />
               </div>
+              <label className="flex cursor-pointer select-none items-center gap-2.5 py-1 text-[13px] text-white/90">
+                <input
+                  type="checkbox"
+                  checked={authRemember}
+                  onChange={(e) => setAuthRemember(e.target.checked)}
+                  className="peer sr-only"
+                />
+                <span className="flex h-5 w-5 items-center justify-center rounded-md border border-white/35 bg-black/60 transition peer-checked:border-white peer-checked:bg-white peer-focus-visible:ring-2 peer-focus-visible:ring-white/60">
+                  <Check className={`h-3.5 w-3.5 text-black transition-opacity ${authRemember ? "opacity-100" : "opacity-0"}`} strokeWidth={3} />
+                </span>
+                Remember me
+              </label>
               {authError && (
-                <p className="text-[11px] text-red-300 bg-red-950/60 p-2.5 rounded-xl border border-red-400/30">
-                  {authError}
-                </p>
+                <p className="rounded-xl border border-red-400/30 bg-red-950/60 p-2.5 text-[12px] text-red-300" role="alert">{authError}</p>
               )}
               <GlassButton
                 type="submit"
                 typeShape="pill"
                 activeWhite={true}
-                disabled={authLoading}
-                className="w-full h-11 text-xs font-extrabold mt-1"
+                disabled={authLoading || !(signInReady)}
+                className="mt-1 h-12 w-full text-sm font-extrabold disabled:opacity-50"
               >
-                {authLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  "Log In"
-                )}
+                {authLoading ? <Loader2 className="h-5 w-5 animate-spin" /> : "Log In"}
               </GlassButton>
             </form>
           )}
 
           {authStep === "SIGN_UP" && (
-            <form onSubmit={handleSignUpSubmit} className="space-y-2.5 pt-1">
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  Email Address
-                </label>
+            <form onSubmit={handleSignUpSubmit} className="space-y-3.5 pt-1" noValidate>
+              {authSuccessMsg && (
+                <p className="rounded-xl border border-white/20 bg-black/60 p-2.5 text-center text-[12px] text-white">{authSuccessMsg}</p>
+              )}
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">Email address</label>
                 <div className="relative">
-                  <Mail className="h-3.5 w-3.5 text-white/50 absolute left-3.5 top-3.5" />
+                  <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/55" />
                   <Input
                     type="email"
+                    inputMode="email"
+                    autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    enterKeyHint="next"
                     required
                     placeholder="you@example.com"
                     value={authEmail}
                     onChange={(e) => setAuthEmail(e.target.value)}
-                    className="pl-10 bg-black/70 border-white/20 text-white placeholder:text-white/40 rounded-xl h-10 text-xs w-full"
+                    onFocus={scrollToField}
+                    className="h-12 w-full rounded-xl border-white/20 bg-black/70 text-base text-white placeholder:text-white/40 pl-10"
                   />
                 </div>
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  Create Password (min. 6 chars)
-                </label>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">Create password</label>
                 <PasswordInput
+                  autoComplete="new-password"
                   required
-                  placeholder="••••••••"
+                  placeholder="Create a password"
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
-                  className="bg-black/70 border-white/20 text-white placeholder:text-white/40 rounded-xl h-10 text-xs w-full"
+                  onFocus={(e) => {
+                    setPwFocus(true);
+                    scrollToField(e);
+                  }}
+                  onBlur={() => setPwFocus(false)}
+                  className={`h-12 w-full rounded-xl bg-black/70 text-base text-white placeholder:text-white/40 ${
+                    pwCheck.ok ? "border-emerald-400/70" : "border-white/20"
+                  }`}
                 />
+                <PasswordChecklist password={authPassword} show={pwFocus || authPassword.length > 0} />
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  Confirm Password
-                </label>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">Confirm password</label>
                 <PasswordInput
+                  autoComplete="new-password"
                   required
-                  placeholder="••••••••"
+                  placeholder="Re-enter your password"
                   value={authConfirmPassword}
                   onChange={(e) => setAuthConfirmPassword(e.target.value)}
-                  className="bg-black/70 border-white/20 text-white placeholder:text-white/40 rounded-xl h-10 text-xs w-full"
+                  onFocus={scrollToField}
+                  aria-invalid={confirmState === "bad"}
+                  className={`h-12 w-full rounded-xl bg-black/70 text-base text-white placeholder:text-white/40 ${
+                    confirmState === "bad" ? "border-red-400/80" : confirmState === "ok" ? "border-emerald-400/70" : "border-white/20"
+                  }`}
                 />
+                {confirmState === "bad" && (
+                  <p className="text-[12px] text-red-300" role="alert">Passwords do not match</p>
+                )}
+                {confirmState === "ok" && <p className="text-[12px] text-emerald-400">Passwords match</p>}
               </div>
               {authError && (
-                <p className="text-[11px] text-red-300 bg-red-950/60 p-2.5 rounded-xl border border-red-400/30">
-                  {authError}
-                </p>
+                <p className="rounded-xl border border-red-400/30 bg-red-950/60 p-2.5 text-[12px] text-red-300" role="alert">{authError}</p>
               )}
               <GlassButton
                 type="submit"
                 typeShape="pill"
                 activeWhite={true}
-                disabled={authLoading}
-                className="w-full h-11 text-xs font-extrabold mt-1"
+                disabled={authLoading || !(signUpReady)}
+                className="mt-1 h-12 w-full text-sm font-extrabold disabled:opacity-50"
               >
-                {authLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  "Sign Up"
-                )}
+                {authLoading ? <Loader2 className="h-5 w-5 animate-spin" /> : "Create Account"}
               </GlassButton>
             </form>
           )}
 
           {authStep === "VERIFY_EMAIL" && (
-            <form onSubmit={handleVerifyEmailSubmit} className="space-y-3 pt-1">
+            <form onSubmit={handleVerifyEmailSubmit} className="space-y-3.5 pt-1" noValidate>
               {authSuccessMsg && (
-                <p className="text-[11px] text-white bg-black/60 p-2.5 rounded-xl border border-white/20 text-center">
-                  {authSuccessMsg}
-                </p>
+                <p className="rounded-xl border border-white/20 bg-black/60 p-2.5 text-center text-[12px] text-white">{authSuccessMsg}</p>
               )}
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  6-digit code
-                </label>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">6-digit code</label>
                 <Input
                   inputMode="numeric"
                   autoComplete="one-time-code"
-                  maxLength={8}
-                  required
-                  placeholder="123456"
+                  pattern="[0-9]*"
+                  maxLength={6}
+                  placeholder="••••••"
                   value={authCode}
-                  onChange={(e) => setAuthCode(e.target.value.replace(/\s/g, ""))}
-                  className="bg-black/70 border-white/20 text-white placeholder:text-white/40 rounded-xl h-11 text-center text-base tracking-[0.4em] w-full"
+                  onChange={(e) => {
+                    const v = e.target.value.replace(/\D/g, "").slice(0, 6);
+                    setAuthCode(v);
+                    if (v.length === 6) verifyWithCode(v);
+                  }}
+                  onFocus={scrollToField}
+                  className="h-14 w-full rounded-xl border-white/20 bg-black/70 text-center text-2xl font-bold tracking-[0.5em] text-white placeholder:text-white/30"
                 />
               </div>
+              <p className="-mt-1 text-[11px] text-white/55">It is checked automatically when you enter all 6 digits.</p>
               {authError && (
-                <p className="text-[11px] text-red-300 bg-red-950/60 p-2.5 rounded-xl border border-red-400/30">
-                  {authError}
-                </p>
+                <p className="rounded-xl border border-red-400/30 bg-red-950/60 p-2.5 text-[12px] text-red-300" role="alert">{authError}</p>
               )}
               <GlassButton
                 type="submit"
                 typeShape="pill"
                 activeWhite={true}
-                disabled={authLoading}
-                className="w-full h-11 text-xs font-extrabold mt-1"
+                disabled={authLoading || !(authCode.length === 6)}
+                className="mt-1 h-12 w-full text-sm font-extrabold disabled:opacity-50"
               >
-                {authLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : "Verify & Continue"}
+                {authLoading ? <Loader2 className="h-5 w-5 animate-spin" /> : "Verify & Continue"}
               </GlassButton>
-              <div className="flex items-center justify-between pt-1.5">
+              <div className="flex items-center justify-between pt-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -3432,19 +3468,27 @@ export default function FusionWallpapersApp() {
                     setAuthError(null);
                     setAuthSuccessMsg(null);
                   }}
-                  className="text-[11px] text-white/80 hover:text-white inline-flex items-center gap-1 font-medium"
+                  className="inline-flex items-center gap-1 text-[12px] font-medium text-white/80 hover:text-white"
                 >
-                  <ArrowLeft className="h-3 w-3" /> Back
+                  <ArrowLeft className="h-3.5 w-3.5" /> Back
                 </button>
                 <button
                   type="button"
                   onClick={handleResendVerification}
-                  disabled={resendCooldown > 0}
-                  className="text-[11px] text-white/80 hover:text-white font-medium disabled:opacity-50"
+                  disabled={resendCooldown > 0 || authLoading}
+                  className="text-[12px] font-semibold text-white/90 hover:text-white disabled:opacity-60"
                 >
                   {resendCooldown > 0 ? `Resend code in ${resendCooldown}s` : "Resend code"}
                 </button>
               </div>
+              {resendCooldown > 0 && (
+                <div className="h-1 overflow-hidden rounded-full bg-white/10" aria-hidden>
+                  <div
+                    className="h-full rounded-full bg-white/70 transition-[width] duration-1000 ease-linear"
+                    style={{ width: `${(resendCooldown / 60) * 100}%` }}
+                  />
+                </div>
+              )}
             </form>
           )}
 
@@ -3525,75 +3569,110 @@ export default function FusionWallpapersApp() {
           )}
 
           {authStep === "UPDATE_PASSWORD" && (
-            <form
-              onSubmit={handleUpdateRecoveredPassword}
-              className="space-y-3 pt-1"
-            >
+            <form onSubmit={handleUpdateRecoveredPassword} className="space-y-3.5 pt-1" noValidate>
               {authSuccessMsg && (
-                <p className="text-[11px] text-white bg-black/60 p-2.5 rounded-xl border border-white/20 text-center">
-                  {authSuccessMsg}
-                </p>
+                <p className="rounded-xl border border-white/20 bg-black/60 p-2.5 text-center text-[12px] text-white">{authSuccessMsg}</p>
               )}
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  6-digit code from your email
-                </label>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">6-digit code from your email</label>
                 <Input
                   inputMode="numeric"
                   autoComplete="one-time-code"
-                  maxLength={8}
-                  required
-                  placeholder="123456"
+                  pattern="[0-9]*"
+                  maxLength={6}
+                  placeholder="••••••"
                   value={authCode}
-                  onChange={(e) => setAuthCode(e.target.value.replace(/\s/g, ""))}
-                  className="bg-black/70 border-white/20 text-white placeholder:text-white/40 rounded-xl h-10 text-center tracking-[0.3em] text-sm w-full"
+                  onChange={(e) => {
+                    const v = e.target.value.replace(/\D/g, "").slice(0, 6);
+                    setAuthCode(v);
+                    
+                  }}
+                  onFocus={scrollToField}
+                  className="h-14 w-full rounded-xl border-white/20 bg-black/70 text-center text-2xl font-bold tracking-[0.5em] text-white placeholder:text-white/30"
                 />
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  New Password (min. 6 chars)
-                </label>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">New password</label>
                 <PasswordInput
+                  autoComplete="new-password"
                   required
-                  placeholder="••••••••"
+                  placeholder="Choose a new password"
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
-                  className="bg-black/70 border-white/20 text-white rounded-xl h-10 text-xs w-full"
+                  onFocus={(e) => {
+                    setPwFocus(true);
+                    scrollToField(e);
+                  }}
+                  onBlur={() => setPwFocus(false)}
+                  className={`h-12 w-full rounded-xl bg-black/70 text-base text-white placeholder:text-white/40 ${
+                    pwCheck.ok ? "border-emerald-400/70" : "border-white/20"
+                  }`}
                 />
+                <PasswordChecklist password={authPassword} show={pwFocus || authPassword.length > 0} />
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-white/90 block">
-                  Confirm New Password
-                </label>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] font-semibold text-white/90">Confirm password</label>
                 <PasswordInput
+                  autoComplete="new-password"
                   required
-                  placeholder="••••••••"
+                  placeholder="Re-enter your password"
                   value={authConfirmPassword}
                   onChange={(e) => setAuthConfirmPassword(e.target.value)}
-                  className="bg-black/70 border-white/20 text-white rounded-xl h-10 text-xs w-full"
+                  onFocus={scrollToField}
+                  aria-invalid={confirmState === "bad"}
+                  className={`h-12 w-full rounded-xl bg-black/70 text-base text-white placeholder:text-white/40 ${
+                    confirmState === "bad" ? "border-red-400/80" : confirmState === "ok" ? "border-emerald-400/70" : "border-white/20"
+                  }`}
                 />
+                {confirmState === "bad" && (
+                  <p className="text-[12px] text-red-300" role="alert">Passwords do not match</p>
+                )}
+                {confirmState === "ok" && <p className="text-[12px] text-emerald-400">Passwords match</p>}
               </div>
               {authError && (
-                <p className="text-[11px] text-red-300 bg-red-950/60 p-2.5 rounded-xl border border-red-400/30">
-                  {authError}
-                </p>
+                <p className="rounded-xl border border-red-400/30 bg-red-950/60 p-2.5 text-[12px] text-red-300" role="alert">{authError}</p>
               )}
               <GlassButton
                 type="submit"
                 typeShape="pill"
                 activeWhite={true}
-                disabled={authLoading}
-                className="w-full h-11 text-xs font-extrabold mt-1"
+                disabled={authLoading || !(resetReady)}
+                className="mt-1 h-12 w-full text-sm font-extrabold disabled:opacity-50"
               >
-                {authLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  "Save New Password"
-                )}
+                {authLoading ? <Loader2 className="h-5 w-5 animate-spin" /> : "Update Password"}
               </GlassButton>
+              <div className="flex items-center justify-between pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthStep("SIGN_IN");
+                    setAuthError(null);
+                    setAuthSuccessMsg(null);
+                  }}
+                  className="inline-flex items-center gap-1 text-[12px] font-medium text-white/80 hover:text-white"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" /> Back
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResendVerification}
+                  disabled={resendCooldown > 0 || authLoading}
+                  className="text-[12px] font-semibold text-white/90 hover:text-white disabled:opacity-60"
+                >
+                  {resendCooldown > 0 ? `Resend code in ${resendCooldown}s` : "Resend code"}
+                </button>
+              </div>
+              {resendCooldown > 0 && (
+                <div className="h-1 overflow-hidden rounded-full bg-white/10" aria-hidden>
+                  <div
+                    className="h-full rounded-full bg-white/70 transition-[width] duration-1000 ease-linear"
+                    style={{ width: `${(resendCooldown / 60) * 100}%` }}
+                  />
+                </div>
+              )}
             </form>
           )}
-        </DialogContent>
+</DialogContent>
       </Dialog>
 
       {/* ================= ACCOUNT SETTINGS MODAL ================= */}
