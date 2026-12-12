@@ -231,8 +231,14 @@ function onAuthChange(cb: (change: AuthChange) => void): () => void {
   };
 }
 
-async function signInWithPassword(email: string, password: string): Promise<AppUser | null> {
-  const { error } = await ac.signIn.email({ email, password });
+async function signInWithPassword(
+  email: string,
+  password: string,
+  rememberMe: boolean = true
+): Promise<AppUser | null> {
+  // rememberMe true  = stay signed in across browser restarts (long-lived secure cookie)
+  // rememberMe false = signed out when the browser closes (session cookie)
+  const { error } = await ac.signIn.email({ email, password, rememberMe });
   if (error) throw toError(error);
   return refreshAndEmit();
 }
