@@ -41,6 +41,8 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   themeColor: "#000000",
+  // when the phone keyboard opens, shrink the page instead of covering the fields
+  interactiveWidget: "resizes-content",
   viewportFit: "cover",
 };
 
