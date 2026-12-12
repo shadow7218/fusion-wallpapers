@@ -11,6 +11,7 @@ import {
 import { db, type AppUser } from "@/lib/db";
 import { AvatarBadge, AVATARS } from "@/components/avatars";
 import GlassControls from "@/components/GlassControls";
+import { checkPassword } from "@/lib/password-rules";
 
 const AVATAR_IDS = ["ember", "moon", "bolt", "blade", "ghost", "crown", "skull", "star", "heart", "rocket"];
 
@@ -174,7 +175,7 @@ export default function SettingsPage() {
   const savePassword = async () => {
     if (busy) return;
     if (!currentPassInput) return flash(false, "Enter your current password.");
-    if (passInput.length < 6) return flash(false, "New password must be at least 6 characters.");
+    if (!checkPassword(passInput).ok) return flash(false, "New password needs 8+ characters, a number and a special character.");
     setBusy(true);
     try {
       await db.changePassword(currentPassInput, passInput);
@@ -349,7 +350,7 @@ export default function SettingsPage() {
                   <div className="fusion-rise flex flex-col gap-2 px-4 pb-4">
                     <input type="password" value={currentPassInput} onChange={(e) => setCurrentPassInput(e.target.value)} placeholder="Current password" className="s-input" />
                     <div className="flex gap-2">
-                      <input type="password" value={passInput} onChange={(e) => setPassInput(e.target.value)} placeholder="New password (min. 6)" className="s-input" />
+                      <input type="password" value={passInput} onChange={(e) => setPassInput(e.target.value)} placeholder="New password (min. 8)" className="s-input" />
                       <button type="button" onClick={savePassword} disabled={busy} className="s-btn">Save</button>
                     </div>
                     <p className="text-[11px]" style={{ color: "var(--s-muted)" }}>
